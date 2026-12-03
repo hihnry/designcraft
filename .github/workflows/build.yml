@@ -39,7 +39,7 @@ jobs:
     env:
       GH_TOKEN: ${{ github.token }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
         with:
           path: recipe
 
@@ -82,10 +82,10 @@ jobs:
   mac:
     needs: prepare
     if: needs.prepare.outputs.build == 'true'
-    runs-on: macos-14 # Apple silicon
+    runs-on: macos-latest # Apple silicon
     timeout-minutes: 120
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
         with:
           path: recipe
 
@@ -96,7 +96,7 @@ jobs:
           git -C src checkout -q FETCH_HEAD
           for p in recipe/patches/*.patch; do git -C src apply "../$p"; done
 
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
         with:
           repository: storytold/craft-fonts
           ref: ${{ needs.prepare.outputs.fonts }}
@@ -120,7 +120,7 @@ jobs:
           CRAFT_FONTS_REQUIRED: "1"
         run: packaging/macos/package.sh --arch aarch64
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v5
         with:
           name: mac
           path: src/dist/release/*.dmg
@@ -135,7 +135,7 @@ jobs:
       - name: Keep line endings as they are
         run: git config --global core.autocrlf false
 
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
         with:
           path: recipe
 
@@ -147,7 +147,7 @@ jobs:
           git -C src checkout -q FETCH_HEAD
           for p in recipe/patches/*.patch; do git -C src apply "../$p"; done
 
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
         with:
           repository: storytold/craft-fonts
           ref: ${{ needs.prepare.outputs.fonts }}
@@ -178,7 +178,7 @@ jobs:
           CRAFT_FONTS_REQUIRED: "1"
         run: ./packaging/windows/package.ps1 -Arch x64
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v5
         with:
           name: windows
           path: |
@@ -193,7 +193,7 @@ jobs:
     env:
       GH_TOKEN: ${{ github.token }}
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v5
         with:
           path: out
           merge-multiple: true
