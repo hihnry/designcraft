@@ -1,0 +1,14 @@
+diff --git a/apps/designcraft/src/main.rs b/apps/designcraft/src/main.rs
+index 36c7c91e8..c2f6db7d8 100644
+--- a/apps/designcraft/src/main.rs
++++ b/apps/designcraft/src/main.rs
+@@ -615,7 +615,8 @@ fn main() -> std::process::ExitCode {
+                     // Installed and updated by the Launcher: never check the stable feed from here.
+                     app.set_updates_managed(Some("ArtCraft Launcher"));
+                 } else {
+-                    app.set_startup_update_check(true);
++                    // A custom build, updated from its own GitHub releases: the official feed would replace it.
++                    app.set_updates_managed(Some("your GitHub copy at github.com/hihnry/designcraft"));
+                 }
+                 if let Some(line) = restarted.or_else(|| created.status_line()) {
+                     app.status(line);

@@ -1,0 +1,503 @@
+diff --git a/crates/doc/src/build.rs b/crates/doc/src/build.rs
+index 9c4f2c002..cb65e3533 100644
+--- a/crates/doc/src/build.rs
++++ b/crates/doc/src/build.rs
+@@ -678,38 +678,52 @@ impl Document {
+     /// Move absolute page `abs` (with the objects on it) to the end of spread `to`, which stops
+     /// shuffling (Layout › Pages: spreads of up to 10 pages).
+     pub fn page_to_spread(&mut self, abs: usize, to: usize) -> Result<()> {
++        self.page_to_spread_at(abs, to, usize::MAX)
++    }
++
++    /// Move absolute page `abs` (with the objects on it) into spread `to` before its page `at`
++    /// (`at` past the end appends), as a page dragged beside a spread in the Pages panel. Within
++    /// its own spread the page changes place. The spread stops shuffling; objects stay on their
++    /// pages, in every spread whose pages move.
++    pub fn page_to_spread_at(&mut self, abs: usize, to: usize, at: usize) -> Result<()> {
+         let (si, pi) = self.page_loc(abs).ok_or(DocError::NoPage(abs))?;
+         if to >= self.spreads.len() {
+             return Err(DocError::Invalid(format!("no spread {to}")));
+         }
+         if si == to {
++            let n = self.spreads[si].pages.len();
++            let at = at.min(n);
++            if at == pi || at == pi + 1 {
++                return Ok(());
++            }
++            let sp = Arc::make_mut(&mut self.spreads[si]);
++            let tags = tag_items(sp);
++            let page = sp.pages.remove(pi);
++            sp.pages.insert(if at > pi { at - 1 } else { at }, page);
++            sp.relayout();
++            sp.allow_shuffle = false;
++            follow_pages(sp, tags);
+             return Ok(());
+         }
+         if self.spreads[to].pages.len() >= 10 {
+             return Err(DocError::Invalid("a spread holds at most 10 pages".into()));
+         }
+-        // Take the page and its objects out of their spread.
++        // Take the page and its objects out of their spread; the pages left close up.
+         let src = Arc::make_mut(&mut self.spreads[si]);
++        let mut tags = tag_items(src);
+         let page = src.pages.remove(pi);
+-        let pb = page.bounds();
+-        let (moving, staying): (Vec<_>, Vec<_>) = std::mem::take(&mut src.items).into_iter().partition(|it| {
+-            let c = it.bounds().center();
+-            c.x >= pb.x0 && c.x < pb.x1
+-        });
+-        src.items = staying;
++        let (moving, staying): (Vec<_>, Vec<_>) = std::mem::take(&mut tags).into_iter().partition(|(id, _, _)| *id == Some(page.id));
+         src.relayout();
+-        // Append to the target; objects keep their place on the page.
++        follow_pages(src, staying);
++        // Put it in the target; the target's objects follow their pages.
+         let dst = Arc::make_mut(&mut self.spreads[to]);
+-        let x = dst.pages.last().map_or(0.0, |p| p.x + p.width);
+-        let dx = x - page.x;
+-        dst.pages.push(page);
++        let mut tags = tag_items(dst);
++        let at = at.min(dst.pages.len());
++        dst.pages.insert(at, page);
+         dst.relayout();
+         dst.allow_shuffle = false;
+-        for it in moving {
+-            let mut it = Arc::unwrap_or_clone(it);
+-            it.xf = Affine::translate((dx, 0.0)) * it.xf;
+-            dst.items.push(Arc::new(it));
+-        }
++        tags.extend(moving);
++        follow_pages(dst, tags);
+         if self.spreads[si].pages.is_empty() {
+             self.spreads.remove(si);
+         }
+@@ -982,6 +996,33 @@ fn settle_sections(sections: Vec<Section>, left: usize) -> Vec<Section> {
+     kept
+ }
+ 
++/// Each of a spread's objects (taken out of it) with the page its centre is on and that page's x.
++fn tag_items(sp: &mut Spread) -> Vec<(Option<PageId>, f64, Arc<Item>)> {
++    let pages: Vec<(PageId, f64, f64)> = sp.pages.iter().map(|p| (p.id, p.x, p.x + p.width)).collect();
++    std::mem::take(&mut sp.items)
++        .into_iter()
++        .map(|it| {
++            let c = it.bounds().center().x;
++            let on = pages.iter().find(|(_, x0, x1)| c >= *x0 && c < *x1).map(|(id, x0, _)| (*id, *x0));
++            (on.map(|o| o.0), on.map_or(0.0, |o| o.1), it)
++        })
++        .collect()
++}
++
++/// Put tagged objects back in `sp`, moved as far as their page moved (objects on no page stay).
++fn follow_pages(sp: &mut Spread, tags: Vec<(Option<PageId>, f64, Arc<Item>)>) {
++    for (id, old_x, it) in tags {
++        let dx = id.and_then(|id| sp.pages.iter().find(|p| p.id == id)).map_or(0.0, |p| p.x - old_x);
++        if dx == 0.0 {
++            sp.items.push(it);
++        } else {
++            let mut it = Arc::unwrap_or_clone(it);
++            it.xf = Affine::translate((dx, 0.0)) * it.xf;
++            sp.items.push(Arc::new(it));
++        }
++    }
++}
++
+ #[cfg(test)]
+ mod tests {
+     use super::*;
+diff --git a/crates/engine/src/cmd/layout/pages.rs b/crates/engine/src/cmd/layout/pages.rs
+index 4a7092eb2..a74e905f2 100644
+--- a/crates/engine/src/cmd/layout/pages.rs
++++ b/crates/engine/src/cmd/layout/pages.rs
+@@ -425,6 +425,35 @@ mod spread_tests {
+         assert_eq!(d.page_count(), 6);
+         d.check().unwrap();
+     }
++
++    #[test]
++    fn a_page_joins_a_spread_at_its_start_or_moves_within_it_with_its_objects() {
++        let mut s = crate::Session::new();
++        s.execute("file.new", &json!({"pages": 3, "facingPages": false})).unwrap();
++        // [1] [2] [3]: page 3 joins spread 0 at its start → [3 1] [2].
++        let frame_on = |s: &mut crate::Session, abs: usize| {
++            let d = s.doc().unwrap().doc.clone();
++            let (si, pi) = d.page_loc(abs).unwrap();
++            let x = d.spreads[si].pages[pi].x;
++            s.execute("frame.create", &json!({"spread": si, "rect": [x + 50.0, 50, x + 150.0, 150]})).unwrap()["id"].as_u64().unwrap()
++        };
++        let on_1 = frame_on(&mut s, 0);
++        let on_3 = frame_on(&mut s, 2);
++        s.execute("layout.pages.toSpread", &json!({"page": 3, "spread": 0, "at": 0})).unwrap();
++        let d = s.doc().unwrap().doc.clone();
++        assert_eq!(d.spreads.len(), 2);
++        assert_eq!(d.spreads[0].pages.len(), 2);
++        assert!(!d.spreads[0].allow_shuffle);
++        assert_eq!(d.page_of_item(designcraft_doc::ItemId(on_3)), Some(0), "the dragged page's object went with it");
++        assert_eq!(d.page_of_item(designcraft_doc::ItemId(on_1)), Some(1), "the object on the page that moved right followed it");
++        // Within its own spread the page moves: [3 1] → [1 3].
++        s.execute("layout.pages.toSpread", &json!({"page": 1, "spread": 0, "at": 2})).unwrap();
++        let d = s.doc().unwrap().doc.clone();
++        assert_eq!(d.spreads[0].pages.len(), 2);
++        assert_eq!(d.page_of_item(designcraft_doc::ItemId(on_3)), Some(1));
++        assert_eq!(d.page_of_item(designcraft_doc::ItemId(on_1)), Some(0));
++        d.check().unwrap();
++    }
+ }
+ 
+ #[cfg(test)]
+diff --git a/crates/engine/src/cmd/layout/registry.rs b/crates/engine/src/cmd/layout/registry.rs
+index 3c4677eff..cedf3c106 100644
+--- a/crates/engine/src/cmd/layout/registry.rs
++++ b/crates/engine/src/cmd/layout/registry.rs
+@@ -590,14 +590,15 @@ pub fn specs() -> Vec<CommandSpec> {
+             "Add Page to Spread",
+             ["Layout", "Pages"],
+             None,
+-            "{page (1-based), spread (0-based)} — the page joins that spread (up to 10 pages; the spread stops shuffling)",
++            "{page (1-based), spread (0-based), at?: page position in the spread (0-based; default: the end)} — the page joins that spread there, or moves there within its own spread (up to 10 pages; the spread stops shuffling)",
+             has_doc,
+             |s, p| {
+                 let page =
+                     p.get("page").and_then(Value::as_u64).filter(|n| *n >= 1).ok_or_else(|| bad("layout.pages.toSpread", "missing page"))? as usize;
+                 let spread = p.get("spread").and_then(Value::as_u64).ok_or_else(|| bad("layout.pages.toSpread", "missing spread"))? as usize;
++                let at = p.get("at").and_then(Value::as_u64).map_or(usize::MAX, |n| n as usize);
+                 s.edit(|d, _| {
+-                    d.page_to_spread(page - 1, spread)?;
++                    d.page_to_spread_at(page - 1, spread, at)?;
+                     Ok(json!({"spreads": d.spreads.len()}))
+                 })
+             }
+diff --git a/crates/ui-egui/src/panels/pages.rs b/crates/ui-egui/src/panels/pages.rs
+index a26ef9d03..6e1914dca 100644
+--- a/crates/ui-egui/src/panels/pages.rs
++++ b/crates/ui-egui/src/panels/pages.rs
+@@ -488,14 +488,22 @@ impl Plan {
+     }
+ }
+ 
+-/// A page or a parent dropped on a page: what was dragged, the page it landed on and whether the drop copies (Alt).
+-type PageDrop = (PageDrag, usize, bool);
++/// A drop in the panel's spreads.
++enum PageDrop {
++    /// A page or a parent dropped on a page: what was dragged, the page it landed on and whether the drop copies (Alt).
++    On(PageDrag, usize, bool),
++    /// A page dropped at a spread's edge or between two of its pages: it joins the spread there, as in InDesign.
++    Join { from: usize, spread: usize, at: usize },
++}
+ 
+ /// Applies a drop on a page: pages reorder (Alt copies a page that is a spread of its own to where it is dropped, in one
+ /// undo step; a page from a larger spread moves as usual), parents apply.
+ fn apply_drop(app: &mut DesignApp, doc: &designcraft_doc::Document, drop: Option<PageDrop>) {
+     match drop {
+-        Some((PageDrag::Page(from), to, alt)) => {
++        Some(PageDrop::Join { from, spread, at }) => {
++            let _ = app.run("layout.pages.toSpread", json!({"page": from + 1, "spread": spread, "at": at}));
++        }
++        Some(PageDrop::On(PageDrag::Page(from), to, alt)) => {
+             let copy = doc.page_loc(from).and_then(|(si, _)| (alt && doc.spreads.get(si).is_some_and(|s| s.pages.len() == 1)).then_some(si));
+             if let Some(si) = copy {
+                 let _ = app.run("layout.pages.duplicateSpread", json!({"spread": si, "to": to}));
+@@ -503,7 +511,7 @@ fn apply_drop(app: &mut DesignApp, doc: &designcraft_doc::Document, drop: Option
+                 let _ = app.run("layout.pages.move", json!({"from": from, "to": to}));
+             }
+         }
+-        Some((PageDrag::Parent(parent), to, _)) => {
++        Some(PageDrop::On(PageDrag::Parent(parent), to, _)) => {
+             let _ = app.run("layout.pages.applyParent", json!({"pages": [to], "parent": parent.map(|id| id.0)}));
+         }
+         None => {}
+diff --git a/crates/ui-egui/src/panels/pages/framework.rs b/crates/ui-egui/src/panels/pages/framework.rs
+index 69ab2edad..fab6b810f 100644
+--- a/crates/ui-egui/src/panels/pages/framework.rs
++++ b/crates/ui-egui/src/panels/pages/framework.rs
+@@ -98,6 +98,8 @@ pub(super) struct PageCellOutput {
+     pub click: Option<Click>,
+     /// The page or parent dropped on the cell, and whether the drop copies (Alt).
+     pub dropped: Option<(PageDrag, DropOperation)>,
++    /// A page dropped at the cell's left or right edge, to join the spread there: the page and its place in the spread.
++    pub joined: Option<(usize, usize)>,
+     /// How far a handle was dragged in this pass.
+     pub moved: Option<f32>,
+ }
+@@ -110,21 +112,74 @@ impl Outcome for PageCellOutput {
+     }
+ }
+ 
+-/// Where a drop on a cell lands: the cell.
++/// A page cell's edges where a dragged page joins its spread, as InDesign's: the spread's pages (the first one's
++/// absolute index and how many), and for each edge the place in the spread a page dropped there takes and the x of the
++/// line that shows it. A drop within `width` of an edge joins; a cell with no `into` joins anywhere on it.
++#[derive(Clone, Copy, Debug)]
++pub(super) struct Join {
++    pub first: usize,
++    pub pages: usize,
++    pub left: Option<(usize, f32)>,
++    pub right: Option<(usize, f32)>,
++    pub width: f32,
++}
++
++impl Join {
++    /// Where page `from` dropped at `x` on `rect` joins the spread: its place there and the line's x. Not where the page
++    /// wouldn't move (beside itself in its own spread), nor in a full spread of another.
++    fn at(&self, rect: Rect, from: usize, x: f32) -> Option<(usize, f32)> {
++        let own = (self.first..self.first + self.pages).contains(&from);
++        if !own && self.pages >= 10 {
++            return None;
++        }
++        let side = if x < rect.left() + self.width {
++            self.left
++        } else if x > rect.right() - self.width {
++            self.right
++        } else {
++            None
++        }?;
++        let still = own && (side.0 == from - self.first || side.0 == from - self.first + 1);
++        (!still).then_some(side)
++    }
++}
++
++/// What a drop on a cell does: goes into the cell, or joins the spread at one of its edges.
++#[derive(Clone, Debug)]
++enum CellDrop {
++    Into(PageDrag, DropOperation),
++    Join { from: usize, at: usize, x: f32 },
++}
++
++/// Where a drop on a cell lands: the cell, or the spread beside one of its edges.
+ struct OnCell {
+     rect: Rect,
+-    accepts: fn(&PageDrag) -> bool,
++    accepts: Option<fn(&PageDrag) -> bool>,
++    join: Option<Join>,
++}
++
++impl OnCell {
++    fn joins(&self, payload: &PageDrag, at: Pos2) -> Option<(usize, usize, f32)> {
++        let (PageDrag::Page(from), Some(join)) = (payload, self.join) else { return None };
++        join.at(self.rect, *from, at.x).map(|(place, x)| (*from, place, x))
++    }
+ }
+ 
+ impl DropTarget<PageDrag> for OnCell {
+-    type Drop = (PageDrag, DropOperation);
++    type Drop = CellDrop;
+ 
+-    fn accept(&self, payload: &PageDrag, _: Pos2, op: DropOperation) -> Option<Self::Drop> {
+-        (self.accepts)(payload).then(|| (payload.clone(), op))
++    fn accept(&self, payload: &PageDrag, at: Pos2, op: DropOperation) -> Option<Self::Drop> {
++        if let Some((from, place, x)) = self.joins(payload, at) {
++            return Some(CellDrop::Join { from, at: place, x });
++        }
++        self.accepts.is_some_and(|accepts| accepts(payload)).then(|| CellDrop::Into(payload.clone(), op))
+     }
+ 
+-    fn mark(&self, _: &Self::Drop) -> DropMark {
+-        DropMark::Into(self.rect)
++    fn mark(&self, drop: &Self::Drop) -> DropMark {
++        match drop {
++            CellDrop::Into(..) => DropMark::Into(self.rect),
++            CellDrop::Join { x, .. } => DropMark::line(pos2(*x, self.rect.top() - 3.0), pos2(*x, self.rect.bottom() + 3.0)),
++        }
+     }
+ }
+ 
+@@ -144,6 +199,8 @@ pub(super) struct PageCell<'a> {
+     look: Look,
+     click: Option<Click>,
+     dropped: Option<(PageDrag, DropOperation)>,
++    join: Option<Join>,
++    joined: Option<(usize, usize)>,
+     moved: Option<f32>,
+     follow: bool,
+     /// A chosen cell is filled with the selection colour: how far it is inset from the cell's rect, and its corner radius.
+@@ -163,6 +220,8 @@ impl<'a> PageCell<'a> {
+             look: Look::default(),
+             click: None,
+             dropped: None,
++            join: None,
++            joined: None,
+             moved: None,
+             follow: false,
+             fills: None,
+@@ -209,6 +268,12 @@ impl<'a> PageCell<'a> {
+         self
+     }
+ 
++    /// A page dragged to the cell's edges joins the spread there.
++    pub(super) fn joins(mut self, join: Join) -> Self {
++        self.join = Some(join);
++        self
++    }
++
+     /// The cell, while chosen, is filled with the framework's selection colour, `inset` from its rect and with corners of
+     /// `radius`.
+     pub(super) fn fills_selection(mut self, inset: Vec2, radius: u8) -> Self {
+@@ -288,10 +353,17 @@ impl Component for PageCell<'_> {
+             let double = !activation.by_key && matches!(phase, PressPhase::Release { start, .. } if start.clicks == 2);
+             self.click = Some(Click { double, by_key: activation.by_key });
+         }
+-        if let Some(accepts) = self.takes {
+-            let rect = cx.rect;
+-            self.look.over = cx.dragging::<PageDrag>().is_some_and(|(payload, at)| rect.contains(at) && accepts(&payload));
+-            self.dropped = cx.drop_target::<PageDrag, _>(&OnCell { rect, accepts });
++        if self.takes.is_some() || self.join.is_some() {
++            let target = OnCell { rect: cx.rect, accepts: self.takes, join: self.join };
++            // Over the cell (its outline shows) unless at an edge where the page joins the spread (a line shows).
++            self.look.over = cx.dragging::<PageDrag>().is_some_and(|(payload, at)| {
++                target.rect.contains(at) && target.joins(&payload, at).is_none() && target.accepts.is_some_and(|a| a(&payload))
++            });
++            match cx.drop_target::<PageDrag, _>(&target) {
++                Some(CellDrop::Into(payload, op)) => self.dropped = Some((payload, op)),
++                Some(CellDrop::Join { from, at, .. }) => self.joined = Some((from, at)),
++                None => {}
++            }
+         }
+     }
+ 
+@@ -318,7 +390,7 @@ impl Component for PageCell<'_> {
+     }
+ 
+     fn finish(self, cx: Cx<'_, Self>) -> PageCellOutput {
+-        PageCellOutput { response: cx.response.clone(), click: self.click, dropped: self.dropped, moved: self.moved }
++        PageCellOutput { response: cx.response.clone(), click: self.click, dropped: self.dropped, joined: self.joined, moved: self.moved }
+     }
+ }
+ 
+@@ -815,6 +887,11 @@ fn layout_header(app: &mut DesignApp, ui: &mut Ui, doc: &designcraft_doc::Docume
+     }
+ }
+ 
++/// How far beside a spread a dragged page can be dropped to join it.
++const JOIN_ZONE_W: f32 = 18.0;
++/// How far inside a page, from its left or right edge, a dragged page dropped joins the spread there.
++const JOIN_INSIDE_W: f32 = 7.0;
++
+ /// The document's spreads `range`, each a row centred on its spine.
+ fn spreads(app: &mut DesignApp, ui: &mut Ui, doc: &designcraft_doc::Document, p: &Plan, range: Range<usize>, drop: &mut Option<PageDrop>) {
+     let followed_id = egui::Id::unique("pages_panel_followed");
+@@ -839,16 +916,43 @@ fn spreads(app: &mut DesignApp, ui: &mut Ui, doc: &designcraft_doc::Document, p:
+         if !ui.is_rect_visible(row) {
+             continue;
+         }
++        let n = sp.pages.len();
++        let page_rect = |pg: &designcraft_doc::Page| {
++            let x0 = row.min.x + center + (pg.x as f32 - spine) * scale;
++            Rect::from_min_size(pos2(x0, top), vec2(pg.width as f32 * scale, pg.height as f32 * scale))
++        };
++        // Just outside the spread's first and last page, a dragged page joins the spread at that end.
++        if let (Some(l), Some(r)) = (sp.pages.first().map(page_rect), sp.pages.last().map(page_rect)) {
++            let h = row_h;
++            let zones = [
++                (
++                    0,
++                    Rect::from_min_max(pos2(l.left() - JOIN_ZONE_W, top), pos2(l.left(), top + h)),
++                    Join { first, pages: n, left: Some((0, l.left())), right: None, width: f32::INFINITY },
++                ),
++                (
++                    1,
++                    Rect::from_min_max(pos2(r.right(), top), pos2(r.right() + JOIN_ZONE_W, top + h)),
++                    Join { first, pages: n, left: Some((n, r.right())), right: None, width: f32::INFINITY },
++                ),
++            ];
++            for (side, zone, join) in zones {
++                let out = PageCell::plain().id_salt(("pages_join", si, side)).joins(join).show_at(ui, zone);
++                if let Some((from, at)) = out.joined {
++                    *drop = Some(PageDrop::Join { from, spread: si, at });
++                }
++            }
++        }
+         for (pi, pg) in sp.pages.iter().enumerate() {
+             let abs = first + pi;
+-            let x0 = row.min.x + center + (pg.x as f32 - spine) * scale;
+-            let at = Rect::from_min_size(pos2(x0, top), vec2(pg.width as f32 * scale, pg.height as f32 * scale));
++            let at = page_rect(pg);
+             // The parent's prefix, in the outer top corner (black on white).
+             let prefix = pg
+                 .parent
+                 .and_then(|pid| doc.parents.iter().find(|x| x.id == pid))
+                 .map(|pp| (pp.parent.as_ref().map(|i| i.prefix.clone()).unwrap_or_default(), pg.side == designcraft_doc::PageSide::Left));
+-            page(app, ui, doc, p, Thumbnail { abs, si, at, prefix }, drop);
++            let join = Join { first, pages: n, left: Some((pi, at.left())), right: Some((pi + 1, at.right())), width: JOIN_INSIDE_W };
++            page(app, ui, doc, p, Thumbnail { abs, si, at, prefix, join }, drop);
+             if abs == 0 || doc.sections.iter().any(|s| s.start == abs) {
+                 section_marker(app, ui, p, abs, pos2(at.center().x, row.min.y + 4.0));
+             }
+@@ -864,12 +968,13 @@ struct Thumbnail {
+     si: usize,
+     at: Rect,
+     prefix: Option<(String, bool)>,
++    join: Join,
+ }
+ 
+ /// One page's thumbnail: a click goes to it, a drag moves or copies it, a page or a parent dropped on it reorders or
+ /// applies, and its menu is the page's.
+ fn page(app: &mut DesignApp, ui: &mut Ui, doc: &designcraft_doc::Document, p: &Plan, shown: Thumbnail, drop: &mut Option<PageDrop>) {
+-    let Thumbnail { abs, si, at, prefix } = shown;
++    let Thumbnail { abs, si, at, prefix, join } = shown;
+     let ctx = ui.ctx().clone();
+     let selected = abs == p.cur && !p.editing_parents;
+     let name = app.session.page_label(abs);
+@@ -879,6 +984,7 @@ fn page(app: &mut DesignApp, ui: &mut Ui, doc: &designcraft_doc::Document, p: &P
+         .chosen(selected)
+         .drags(PageDrag::Page(abs), name)
+         .takes(takes_any)
++        .joins(join)
+         .painted(move |painter, rect, look| {
+             let tint = if selected { SELECTED_TINT } else { Color32::WHITE };
+             match &tex {
+@@ -914,7 +1020,10 @@ fn page(app: &mut DesignApp, ui: &mut Ui, doc: &designcraft_doc::Document, p: &P
+         crate::canvas::go_to_page(app, abs);
+     }
+     if let Some((payload, op)) = out.dropped {
+-        *drop = Some((payload, abs, op == DropOperation::Copy));
++        *drop = Some(PageDrop::On(payload, abs, op == DropOperation::Copy));
++    }
++    if let Some((from, at)) = out.joined {
++        *drop = Some(PageDrop::Join { from, spread: si, at });
+     }
+     let label = crate::i18n::tr(&app.ui.language, "Pages").to_owned();
+     if let Some(act) = context_menu(ui, label, &out.response, || page_entries(app, doc, &p.layouts, abs, si)) {
+diff --git a/crates/ui-egui/src/panels/pages/tests.rs b/crates/ui-egui/src/panels/pages/tests.rs
+index 7217fce5e..835b2d315 100644
+--- a/crates/ui-egui/src/panels/pages/tests.rs
++++ b/crates/ui-egui/src/panels/pages/tests.rs
+@@ -802,4 +802,39 @@ mod framework_path {
+         assert_eq!((dialog.id.as_str(), dialog.fields.get("page")), ("numberingSection", Some(&json!(3))));
+         assert_eq!(crate::canvas::current_page(h.state()), Some(2), "the clicked page came into view");
+     }
++
++    /// As in InDesign: a page dragged just past a spread's edge joins it there, and one dragged to the line between two
++    /// pages goes in between them, no menu needed.
++    #[test]
++    fn a_page_dragged_beside_a_spread_or_between_its_pages_joins_it_there() {
++        let mut h = open(app_with(4, false), vec2(300.0, 700.0));
++        let ids: Vec<_> = (0..4).map(|i| document(&h).page(i).unwrap().id).collect();
++        // [1] [2] [3] [4]: page 2 just right of page 1 → [1 2] [3] [4].
++        let (from, to) = (pos_of(&h, "Page 2"), h.get_by_label("Page 1").rect().right_center() + vec2(8.0, 0.0));
++        drag(&mut h, from, to, Modifiers::NONE);
++        let d = document(&h);
++        assert_eq!(d.spreads[0].pages.len(), 2, "page 2 joined page 1's spread");
++        // Page 3 just left of page 1 → [3 1 2] [4].
++        let (from, to) = (pos_of(&h, "Page 3"), h.get_by_label("Page 1").rect().left_center() - vec2(8.0, 0.0));
++        drag(&mut h, from, to, Modifiers::NONE);
++        // Page 4 on the line between the spread's pages "1" and "2" (now labelled 2 and 3) → [3 1 4 2].
++        let line = h.get_by_label("Page 2").rect().right_center();
++        let from = pos_of(&h, "Page 4");
++        drag(&mut h, from, line, Modifiers::NONE);
++        let d = document(&h);
++        assert_eq!(d.spreads.len(), 1);
++        let order: Vec<_> = d.spreads[0].pages.iter().map(|p| p.id).collect();
++        assert_eq!(order, vec![ids[2], ids[0], ids[3], ids[1]]);
++        d.check().unwrap();
++    }
++
++    /// A page dropped in the middle of another page still moves there, as before.
++    #[test]
++    fn a_page_dropped_mid_page_still_moves_rather_than_joins() {
++        let mut h = open(app_with(3, false), vec2(300.0, 700.0));
++        let start = h.state().session.journal.len();
++        let (from, to) = (pos_of(&h, "Page 1"), pos_of(&h, "Page 3"));
++        drag(&mut h, from, to, Modifiers::NONE);
++        assert_eq!(journal_from(&h, start), [("layout.pages.move".to_owned(), json!({"from": 0, "to": 2}))]);
++    }
+ }

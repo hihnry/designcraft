@@ -1,0 +1,217 @@
+name: Build custom DesignCraft
+
+# Every night: if DesignCraft has new code, apply the custom features in patches/ to it and build
+# a Mac app (.dmg) and a Windows installer (.msi) and portable zip, published as a GitHub release.
+# If the features no longer fit the new code, nothing is built and an issue says so.
+
+on:
+  schedule:
+    - cron: "17 10 * * *" # 2:17 AM Pacific
+  workflow_dispatch:
+    inputs:
+      force:
+        description: "Build even if this DesignCraft version was already built"
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+  issues: write
+
+concurrency:
+  group: custom-build
+  cancel-in-progress: false
+
+env:
+  UPSTREAM: https://github.com/storytold/designcraft.git
+  CARGO_TERM_COLOR: always
+
+jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      build: ${{ steps.check.outputs.build }}
+      sha: ${{ steps.check.outputs.sha }}
+      version: ${{ steps.check.outputs.version }}
+      tag: ${{ steps.check.outputs.tag }}
+      fonts: ${{ steps.check.outputs.fonts }}
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: recipe
+
+      - name: Find the latest DesignCraft
+        id: check
+        run: |
+          git clone --depth 1 "$UPSTREAM" src
+          cd src
+          sha="$(git rev-parse HEAD)"
+          version="$(awk '/^\[/ { p = ($0 == "[workspace.package]"); next } p && $1 == "version" { gsub(/[" ]/, "", $3); print $3; exit }' Cargo.toml)"
+          fonts="$(grep -m1 -E '^\s*craft-fonts-ref:' .github/workflows/release.yml | awk '{print $2}')"
+          tag="v${version}-custom.${sha:0:9}"
+          build=true
+          if gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1 && [ "${{ inputs.force }}" != "true" ]; then
+            echo "Already built $tag; nothing to do."
+            build=false
+          fi
+          { echo "sha=$sha"; echo "version=$version"; echo "tag=$tag"; echo "fonts=$fonts"; echo "build=$build"; } >> "$GITHUB_OUTPUT"
+
+      - name: Check the custom features still fit
+        if: steps.check.outputs.build == 'true'
+        run: |
+          cd src
+          for p in ../recipe/patches/*.patch; do
+            echo "== $(basename "$p")"
+            git apply --check -v "$p"
+          done
+
+      - name: Report features that no longer fit
+        if: failure()
+        run: |
+          title="Custom features no longer fit the latest DesignCraft"
+          body="DesignCraft changed (upstream commit ${{ steps.check.outputs.sha }}) and a patch in patches/ no longer applies, so no new build was made. Your last build still works. Ask Claude to update the patch, then run the workflow again (Actions > Build custom DesignCraft > Run workflow). Log: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+          if [ -z "$(gh issue list --repo "$GITHUB_REPOSITORY" --state open --search "in:title \"$title\"" --json number --jq '.[].number')" ]; then
+            gh issue create --repo "$GITHUB_REPOSITORY" --title "$title" --body "$body"
+          else
+            echo "An issue is already open."
+          fi
+
+  mac:
+    needs: prepare
+    if: needs.prepare.outputs.build == 'true'
+    runs-on: macos-14 # Apple silicon
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: recipe
+
+      - name: Get DesignCraft and add the custom features
+        run: |
+          git init -q src
+          git -C src fetch --depth 1 "$UPSTREAM" "${{ needs.prepare.outputs.sha }}"
+          git -C src checkout -q FETCH_HEAD
+          for p in recipe/patches/*.patch; do git -C src apply "../$p"; done
+
+      - uses: actions/checkout@v4
+        with:
+          repository: storytold/craft-fonts
+          ref: ${{ needs.prepare.outputs.fonts }}
+          path: craft-fonts
+          lfs: true
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src
+
+      - name: Build the Mac app
+        working-directory: src
+        env:
+          DESIGNCRAFT_VERSION: ${{ needs.prepare.outputs.version }}
+          DESIGNCRAFT_BUILD_SHA: ${{ needs.prepare.outputs.sha }}
+          CRAFT_FONTS_DIR: ${{ github.workspace }}/craft-fonts
+          CRAFT_FONTS_REQUIRED: "1"
+        run: packaging/macos/package.sh --arch aarch64
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mac
+          path: src/dist/release/*.dmg
+          if-no-files-found: error
+
+  windows:
+    needs: prepare
+    if: needs.prepare.outputs.build == 'true'
+    runs-on: windows-latest
+    timeout-minutes: 120
+    steps:
+      - name: Keep line endings as they are
+        run: git config --global core.autocrlf false
+
+      - uses: actions/checkout@v4
+        with:
+          path: recipe
+
+      - name: Get DesignCraft and add the custom features
+        shell: bash
+        run: |
+          git init -q src
+          git -C src fetch --depth 1 "$UPSTREAM" "${{ needs.prepare.outputs.sha }}"
+          git -C src checkout -q FETCH_HEAD
+          for p in recipe/patches/*.patch; do git -C src apply "../$p"; done
+
+      - uses: actions/checkout@v4
+        with:
+          repository: storytold/craft-fonts
+          ref: ${{ needs.prepare.outputs.fonts }}
+          path: craft-fonts
+          lfs: true
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src
+
+      - name: Install the installer builder (WiX)
+        shell: pwsh
+        run: |
+          dotnet tool install --global wix --version 5.0.2
+          if ($LASTEXITCODE -ne 0) { throw 'WiX installation failed' }
+
+      - name: Build the Windows installer and portable zip
+        working-directory: src
+        shell: pwsh
+        env:
+          DESIGNCRAFT_VERSION: ${{ needs.prepare.outputs.version }}
+          DESIGNCRAFT_BUILD_SHA: ${{ needs.prepare.outputs.sha }}
+          CRAFT_FONTS_DIR: ${{ github.workspace }}\craft-fonts
+          CRAFT_FONTS_REQUIRED: "1"
+        run: ./packaging/windows/package.ps1 -Arch x64
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows
+          path: |
+            src/dist/release/*.msi
+            src/dist/release/*-portable.zip
+          if-no-files-found: error
+
+  release:
+    needs: [prepare, mac, windows]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: out
+          merge-multiple: true
+
+      - name: Publish the release
+        run: |
+          tag="${{ needs.prepare.outputs.tag }}"
+          sha="${{ needs.prepare.outputs.sha }}"
+          notes="DesignCraft ${{ needs.prepare.outputs.version }} (upstream commit [${sha:0:9}](https://github.com/storytold/designcraft/commit/$sha)) with your custom features:
+
+          - Drag a page beside a spread, or onto the line between two of its pages, to add it there.
+
+          **Mac:** open the .dmg and drag DesignCraft to Applications. **Windows:** run the .msi, or unzip the portable zip."
+          gh release delete "$tag" --repo "$GITHUB_REPOSITORY" --yes --cleanup-tag 2>/dev/null || true
+          gh release create "$tag" out/* --repo "$GITHUB_REPOSITORY" --title "DesignCraft ${{ needs.prepare.outputs.version }} custom (${sha:0:9})" --notes "$notes" --latest
+
+      - name: Close any "no longer fit" issue
+        run: |
+          for n in $(gh issue list --repo "$GITHUB_REPOSITORY" --state open --search 'in:title "Custom features no longer fit"' --json number --jq '.[].number'); do
+            gh issue close "$n" --repo "$GITHUB_REPOSITORY" --comment "Fixed: built ${{ needs.prepare.outputs.tag }}."
+          done
