@@ -205,6 +205,7 @@ jobs:
           notes="DesignCraft ${{ needs.prepare.outputs.version }} (upstream commit [${sha:0:9}](https://github.com/storytold/designcraft/commit/$sha)) with your custom features:
 
           - Drag a page beside a spread, or onto the line between two of its pages, to add it there.
+          - Shift-click or Cmd/Ctrl-click to select several pages; drag or delete them together.
 
           **Mac:** open the .dmg and drag DesignCraft to Applications. **Windows:** run the .msi, or unzip the portable zip."
           gh release delete "$tag" --repo "$GITHUB_REPOSITORY" --yes --cleanup-tag 2>/dev/null || true

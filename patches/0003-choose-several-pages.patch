@@ -1,0 +1,433 @@
+diff --git a/crates/doc/src/build.rs b/crates/doc/src/build.rs
+index fd2f1156e..8b43f8863 100644
+--- a/crates/doc/src/build.rs
++++ b/crates/doc/src/build.rs
+@@ -749,6 +749,77 @@ impl Document {
+         Ok(())
+     }
+ 
++    /// Absolute index of the page `id`.
++    fn page_abs(&self, id: PageId) -> Option<usize> {
++        (0..self.page_count()).find(|&i| self.page(i).is_some_and(|p| p.id == id))
++    }
++
++    /// Move absolute `pages` together, in document order, beside page `to`: after it when the first of them comes
++    /// before it, else before it (a selection of pages dragged onto a page in the Pages panel).
++    pub fn move_pages(&mut self, pages: &[usize], to: usize) -> Result<()> {
++        let n = self.page_count();
++        let mut pages = pages.to_vec();
++        pages.sort_unstable();
++        pages.dedup();
++        if let Some(&bad) = pages.iter().chain(std::iter::once(&to)).find(|&&i| i >= n) {
++            return Err(DocError::NoPage(bad));
++        }
++        if pages.is_empty() || pages.contains(&to) {
++            return Ok(());
++        }
++        let ids: Vec<PageId> = (0..n).filter_map(|i| self.page(i).map(|p| p.id)).collect();
++        let moving: Vec<PageId> = pages.iter().map(|&i| ids[i]).collect();
++        let mut order: Vec<PageId> = ids.iter().copied().filter(|id| !moving.contains(id)).collect();
++        let t = order.iter().position(|id| *id == ids[to]).ok_or(DocError::NoPage(to))?;
++        let at = if pages[0] < to { t + 1 } else { t };
++        order.splice(at..at, moving);
++        for (i, id) in order.iter().enumerate() {
++            let cur = self.page_abs(*id).ok_or(DocError::NoPage(i))?;
++            self.move_page(cur, i)?;
++        }
++        Ok(())
++    }
++
++    /// Move absolute `pages` (with their objects), in document order, into spread `to` before its page `at` (past
++    /// the end appends), as a selection of pages dragged beside a spread in the Pages panel. The spread stops
++    /// shuffling and holds at most 10 pages.
++    pub fn pages_to_spread_at(&mut self, pages: &[usize], to: usize, at: usize) -> Result<()> {
++        let n = self.page_count();
++        let mut pages = pages.to_vec();
++        pages.sort_unstable();
++        pages.dedup();
++        if let Some(&bad) = pages.iter().find(|&&i| i >= n) {
++            return Err(DocError::NoPage(bad));
++        }
++        if to >= self.spreads.len() {
++            return Err(DocError::Invalid(format!("no spread {to}")));
++        }
++        if let [one] = pages[..] {
++            return self.page_to_spread_at(one, to, at);
++        }
++        let moving: Vec<PageId> = pages.iter().filter_map(|&i| self.page(i).map(|p| p.id)).collect();
++        let target: Vec<PageId> = self.spreads[to].pages.iter().map(|p| p.id).collect();
++        let at = at.min(target.len());
++        let before = target[..at].iter().filter(|id| moving.contains(id)).count();
++        let mut order: Vec<PageId> = target.into_iter().filter(|id| !moving.contains(id)).collect();
++        if order.len() + moving.len() > 10 {
++            return Err(DocError::Invalid("a spread holds at most 10 pages".into()));
++        }
++        let ins = at - before;
++        order.splice(ins..ins, moving.iter().copied());
++        let spread = self.spreads[to].id;
++        for (k, id) in order.iter().enumerate().filter(|(_, id)| moving.contains(id)) {
++            let si = self.spreads.iter().position(|s| s.id == spread).ok_or_else(|| DocError::Invalid("spread gone".into()))?;
++            let place = match k {
++                0 => 0,
++                _ => self.spreads[si].pages.iter().position(|p| p.id == order[k - 1]).map_or(0, |i| i + 1),
++            };
++            let abs = self.page_abs(*id).ok_or(DocError::NoPage(k))?;
++            self.page_to_spread_at(abs, si, place)?;
++        }
++        Ok(())
++    }
++
+     /// Apply a parent (None = [None]) to absolute pages.
+     pub fn apply_parent(&mut self, pages: &[usize], parent: Option<SpreadId>) -> Result<()> {
+         if let Some(p) = parent
+diff --git a/crates/engine/src/cmd/layout/pages.rs b/crates/engine/src/cmd/layout/pages.rs
+index aaa481df2..2b9995327 100644
+--- a/crates/engine/src/cmd/layout/pages.rs
++++ b/crates/engine/src/cmd/layout/pages.rs
+@@ -462,6 +462,37 @@ mod spread_tests {
+         assert_eq!(d.page_of_item(designcraft_doc::ItemId(on_1)), Some(0));
+         d.check().unwrap();
+     }
++
++    #[test]
++    fn several_pages_move_or_join_a_spread_together_in_one_step() {
++        let mut s = crate::Session::new();
++        s.execute("file.new", &json!({"pages": 6, "facingPages": false})).unwrap();
++        let ids = |s: &crate::Session| {
++            let d = s.doc().unwrap().doc.clone();
++            (0..d.page_count()).map(|i| d.page(i).unwrap().id).collect::<Vec<_>>()
++        };
++        let p = ids(&s);
++        // Pages 1 and 3 onto page 5: after it, in order → 2 4 5 1 3 6.
++        s.execute("layout.pages.move", &json!({"pages": [0, 2], "to": 4})).unwrap();
++        assert_eq!(ids(&s), [p[1], p[3], p[4], p[0], p[2], p[5]]);
++        // And back before page 2 → 1 3 2 4 5 6, one undo away from the move.
++        s.execute("layout.pages.move", &json!({"pages": [3, 4], "to": 0})).unwrap();
++        assert_eq!(ids(&s), [p[0], p[2], p[1], p[3], p[4], p[5]]);
++        s.execute("edit.undo", &json!({})).unwrap();
++        assert_eq!(ids(&s), [p[1], p[3], p[4], p[0], p[2], p[5]]);
++        s.execute("edit.undo", &json!({})).unwrap();
++        assert_eq!(ids(&s), p);
++        // Pages 2, 4 and 6 join page 3's spread between... at its start → [2 4 6 3].
++        s.execute("layout.pages.toSpread", &json!({"pages": [1, 3, 5], "spread": 2, "at": 0})).unwrap();
++        let d = s.doc().unwrap().doc.clone();
++        let joined: Vec<_> = d.spreads.iter().find(|sp| sp.pages.len() > 1).unwrap().pages.iter().map(|pg| pg.id).collect();
++        assert_eq!(joined, [p[1], p[3], p[5], p[2]]);
++        assert_eq!(d.spreads.len(), 3);
++        d.check().unwrap();
++        s.execute("edit.undo", &json!({})).unwrap();
++        assert_eq!(ids(&s), p);
++        assert_eq!(s.doc().unwrap().doc.spreads.len(), 6);
++    }
+ }
+ 
+ #[cfg(test)]
+diff --git a/crates/engine/src/cmd/layout/registry.rs b/crates/engine/src/cmd/layout/registry.rs
+index a97d61cd9..88be561c8 100644
+--- a/crates/engine/src/cmd/layout/registry.rs
++++ b/crates/engine/src/cmd/layout/registry.rs
+@@ -180,14 +180,29 @@ pub fn specs() -> Vec<CommandSpec> {
+                 })
+             }
+         ),
+-        cmd!("layout.pages.move", "Move Pages…", ["Layout", "Pages"], None, "{from, to}", has_doc, |s, p| {
+-            let from = p.get("from").and_then(Value::as_u64).ok_or_else(|| bad("layout.pages.move", "missing from"))? as usize;
+-            let to = p.get("to").and_then(Value::as_u64).ok_or_else(|| bad("layout.pages.move", "missing to"))? as usize;
+-            s.edit(|d, _| {
+-                d.move_page(from, to)?;
+-                ok()
+-            })
+-        }),
++        cmd!(
++            "layout.pages.move",
++            "Move Pages…",
++            ["Layout", "Pages"],
++            None,
++            "{from, to} or {pages: [0-based page indices], to} (the pages move together beside page to)",
++            has_doc,
++            |s, p| {
++                let to = p.get("to").and_then(Value::as_u64).ok_or_else(|| bad("layout.pages.move", "missing to"))? as usize;
++                if p.get("pages").is_some() {
++                    let pages = page_indices("layout.pages.move", s.doc()?.doc.page_count(), p)?;
++                    return s.edit(|d, _| {
++                        d.move_pages(&pages, to)?;
++                        ok()
++                    });
++                }
++                let from = p.get("from").and_then(Value::as_u64).ok_or_else(|| bad("layout.pages.move", "missing from"))? as usize;
++                s.edit(|d, _| {
++                    d.move_page(from, to)?;
++                    ok()
++                })
++            }
++        ),
+         cmd!(
+             "layout.pages.duplicateSpread",
+             "Duplicate Spread",
+@@ -594,15 +609,20 @@ pub fn specs() -> Vec<CommandSpec> {
+             "Add Page to Spread",
+             ["Layout", "Pages"],
+             None,
+-            "{page (1-based), spread (0-based), at?: page position in the spread (0-based; default: the end)} — the page joins that spread there, or moves there within its own spread (up to 10 pages; the spread stops shuffling)",
++            "{page (1-based), spread (0-based), at?: page position in the spread (0-based; default: the end)} or {pages: [0-based page indices], spread, at?} — the pages join that spread there, in order, or move there within it (up to 10 pages; the spread stops shuffling)",
+             has_doc,
+             |s, p| {
+-                let page =
+-                    p.get("page").and_then(Value::as_u64).filter(|n| *n >= 1).ok_or_else(|| bad("layout.pages.toSpread", "missing page"))? as usize;
++                let pages = if p.get("pages").is_some() {
++                    page_indices("layout.pages.toSpread", s.doc()?.doc.page_count(), p)?
++                } else {
++                    let page =
++                        p.get("page").and_then(Value::as_u64).filter(|n| *n >= 1).ok_or_else(|| bad("layout.pages.toSpread", "missing page"))?;
++                    vec![page as usize - 1]
++                };
+                 let spread = p.get("spread").and_then(Value::as_u64).ok_or_else(|| bad("layout.pages.toSpread", "missing spread"))? as usize;
+                 let at = p.get("at").and_then(Value::as_u64).map_or(usize::MAX, |n| n as usize);
+                 s.edit(|d, _| {
+-                    d.page_to_spread_at(page - 1, spread, at)?;
++                    d.pages_to_spread_at(&pages, spread, at)?;
+                     Ok(json!({"spreads": d.spreads.len()}))
+                 })
+             }
+diff --git a/crates/ui-egui/src/panels/pages.rs b/crates/ui-egui/src/panels/pages.rs
+index 6e1914dca..781d236dc 100644
+--- a/crates/ui-egui/src/panels/pages.rs
++++ b/crates/ui-egui/src/panels/pages.rs
+@@ -369,6 +369,8 @@ struct Plan {
+     parents_h: f32,
+     space: f32,
+     pages_h: f32,
++    /// The pages chosen (Shift- or Cmd/Ctrl-clicked), or the current page.
++    chosen: Vec<usize>,
+     /// The current page and its spread.
+     cur: usize,
+     cur_spread: Option<usize>,
+@@ -469,6 +471,7 @@ impl Plan {
+             parents_h,
+             space,
+             pages_h,
++            chosen: chosen_pages(app, cur),
+             cur,
+             cur_spread,
+             cur_parent,
+@@ -499,9 +502,19 @@ enum PageDrop {
+ /// Applies a drop on a page: pages reorder (Alt copies a page that is a spread of its own to where it is dropped, in one
+ /// undo step; a page from a larger spread moves as usual), parents apply.
+ fn apply_drop(app: &mut DesignApp, doc: &designcraft_doc::Document, drop: Option<PageDrop>) {
++    // A chosen page dragged takes the other chosen pages with it.
++    let cur = crate::canvas::current_page(app).unwrap_or(0);
++    let chosen = chosen_pages(app, cur);
++    let with = |from: usize| (chosen.len() > 1 && chosen.contains(&from)).then(|| chosen.clone());
+     match drop {
+         Some(PageDrop::Join { from, spread, at }) => {
+-            let _ = app.run("layout.pages.toSpread", json!({"page": from + 1, "spread": spread, "at": at}));
++            let _ = match with(from) {
++                Some(pages) => app.run("layout.pages.toSpread", json!({"pages": pages, "spread": spread, "at": at})),
++                None => app.run("layout.pages.toSpread", json!({"page": from + 1, "spread": spread, "at": at})),
++            };
++        }
++        Some(PageDrop::On(PageDrag::Page(from), to, false)) if with(from).is_some() => {
++            let _ = app.run("layout.pages.move", json!({"pages": chosen, "to": to}));
+         }
+         Some(PageDrop::On(PageDrag::Page(from), to, alt)) => {
+             let copy = doc.page_loc(from).and_then(|(si, _)| (alt && doc.spreads.get(si).is_some_and(|s| s.pages.len() == 1)).then_some(si));
+@@ -607,6 +620,41 @@ pub(crate) fn open_parent_options(app: &mut DesignApp, doc: &designcraft_doc::Do
+     ));
+ }
+ 
++/// The pages chosen in the panel, in order: those Shift- or Cmd/Ctrl-clicked since the document last changed, else
++/// the current page `cur`.
++pub(crate) fn chosen_pages(app: &DesignApp, cur: usize) -> Vec<usize> {
++    let now = app.session.active().map(|st| (st.uid, st.revision));
++    match &app.ui.pages_chosen {
++        Some((uid, rev, pages, _)) if now == Some((*uid, *rev)) && !pages.is_empty() => pages.clone(),
++        _ => vec![cur],
++    }
++}
++
++/// Shift-click (`range`) chooses the pages from the last one clicked to `abs`; Cmd/Ctrl-click adds `abs` to the
++/// chosen pages, or takes it out (the last one stays), as in InDesign's Pages panel.
++pub(crate) fn choose_page(app: &mut DesignApp, cur: usize, abs: usize, range: bool) {
++    let Some(now) = app.session.active().map(|st| (st.uid, st.revision)) else { return };
++    let anchor = match &app.ui.pages_chosen {
++        Some((uid, rev, _, anchor)) if now == (*uid, *rev) => *anchor,
++        _ => cur,
++    };
++    let (pages, anchor) = if range {
++        ((anchor.min(abs)..=anchor.max(abs)).collect(), anchor)
++    } else {
++        let mut pages = chosen_pages(app, cur);
++        match pages.iter().position(|p| *p == abs) {
++            Some(i) if pages.len() > 1 => {
++                pages.remove(i);
++            }
++            Some(_) => {}
++            None => pages.push(abs),
++        }
++        pages.sort_unstable();
++        (pages, abs)
++    };
++    app.ui.pages_chosen = Some((now.0, now.1, pages, anchor));
++}
++
+ /// The parent selected in the parents list, when it belongs to the active document.
+ pub(crate) fn selected_parent(app: &DesignApp) -> Option<SpreadId> {
+     let uid = app.session.active()?.uid;
+@@ -872,7 +920,15 @@ fn page_entries(app: &DesignApp, doc: &designcraft_doc::Document, layouts: &[des
+         MenuEntry::item(tr("Move Pages…"), Act::MovePages(abs)),
+         MenuEntry::item(tr("Duplicate Spread"), Act::DuplicateSpread { si, at_end: false }),
+         MenuEntry::item(tr("Duplicate Spread at End of Document"), Act::DuplicateSpread { si, at_end: true }),
+-        MenuEntry::item(tr("Delete Page"), Act::DeletePages(vec![abs])),
++        {
++            // On a chosen page, Delete deletes all the chosen pages.
++            let chosen = chosen_pages(app, crate::canvas::current_page(app).unwrap_or(0));
++            if chosen.len() > 1 && chosen.contains(&abs) {
++                MenuEntry::item(tr("Delete Pages"), Act::DeletePages(chosen))
++            } else {
++                MenuEntry::item(tr("Delete Page"), Act::DeletePages(vec![abs]))
++            }
++        },
+     ];
+     if pages_in_spread > 1 {
+         let first = doc.first_page_of_spread(si);
+diff --git a/crates/ui-egui/src/panels/pages/framework.rs b/crates/ui-egui/src/panels/pages/framework.rs
+index fab6b810f..27376491b 100644
+--- a/crates/ui-egui/src/panels/pages/framework.rs
++++ b/crates/ui-egui/src/panels/pages/framework.rs
+@@ -976,7 +976,7 @@ struct Thumbnail {
+ fn page(app: &mut DesignApp, ui: &mut Ui, doc: &designcraft_doc::Document, p: &Plan, shown: Thumbnail, drop: &mut Option<PageDrop>) {
+     let Thumbnail { abs, si, at, prefix, join } = shown;
+     let ctx = ui.ctx().clone();
+-    let selected = abs == p.cur && !p.editing_parents;
++    let selected = p.chosen.contains(&abs) && !p.editing_parents;
+     let name = app.session.page_label(abs);
+     let tex = (p.thumbnails && ui.is_rect_visible(at)).then(|| thumb(app, &ctx, ThumbOf::Page(abs), p.th)).flatten();
+     let out = PageCell::button(format!("Page {name}"))
+@@ -1012,12 +1012,19 @@ fn page(app: &mut DesignApp, ui: &mut Ui, doc: &designcraft_doc::Document, p: &P
+             }
+         })
+         .show_at(ui, at);
+-    if out.click.is_some() {
+-        select_parent(app, None);
+-        if p.editing_parents {
+-            leave_parent_edit(app);
++    if let Some(click) = out.click {
++        let mods = ui.input(|i| i.modifiers);
++        if !p.editing_parents && !click.by_key && (mods.shift || mods.command) {
++            // Shift-click chooses a range of pages, Cmd/Ctrl-click one more (or one less).
++            super::choose_page(app, p.cur, abs, mods.shift);
++        } else {
++            app.ui.pages_chosen = None;
++            select_parent(app, None);
++            if p.editing_parents {
++                leave_parent_edit(app);
++            }
++            crate::canvas::go_to_page(app, abs);
+         }
+-        crate::canvas::go_to_page(app, abs);
+     }
+     if let Some((payload, op)) = out.dropped {
+         *drop = Some(PageDrop::On(payload, abs, op == DropOperation::Copy));
+@@ -1147,7 +1154,7 @@ fn footer_contents(app: &mut DesignApp, ui: &mut Ui, doc: &designcraft_doc::Docu
+         Text::new(counts).role(TypeRole::Caption).shade(Shade::Muted).show(ui);
+         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+             if footer_button(ui, "trash", false, &tr("Delete selected pages"), footer_id.with("trash"), false).clicked() {
+-                let _ = crate::dialogs::delete_pages(app, vec![cur]);
++                let _ = crate::dialogs::delete_pages(app, super::chosen_pages(app, cur));
+             }
+             // Create new page; a page dropped on it is duplicated at the end of the document.
+             let create = tr("Create new page");
+diff --git a/crates/ui-egui/src/panels/pages/tests.rs b/crates/ui-egui/src/panels/pages/tests.rs
+index 835b2d315..0d6454e6b 100644
+--- a/crates/ui-egui/src/panels/pages/tests.rs
++++ b/crates/ui-egui/src/panels/pages/tests.rs
+@@ -837,4 +837,66 @@ mod framework_path {
+         drag(&mut h, from, to, Modifiers::NONE);
+         assert_eq!(journal_from(&h, start), [("layout.pages.move".to_owned(), json!({"from": 0, "to": 2}))]);
+     }
++
++    fn click_with(h: &mut Installed, label: &str, modifiers: Modifiers) {
++        let at = pos_of(h, label);
++        event(h, Event::PointerMoved(at), modifiers);
++        for pressed in [true, false] {
++            press(h, at, PointerButton::Primary, pressed, modifiers);
++        }
++        steps(h, 4);
++    }
++
++    fn chosen(h: &Installed) -> Vec<usize> {
++        let cur = crate::canvas::current_page(h.state()).unwrap_or(0);
++        super::super::chosen_pages(h.state(), cur)
++    }
++
++    /// As in InDesign: Shift-click chooses a range of pages, Cmd/Ctrl-click adds or takes out one, a plain click
++    /// chooses just that page, and Delete selected pages deletes every chosen page in one step.
++    #[test]
++    fn shift_and_command_click_choose_several_pages_and_delete_takes_them_all() {
++        let mut h = open(app_with(5, false), vec2(300.0, 900.0));
++        click_with(&mut h, "Page 1", Modifiers::NONE);
++        assert_eq!(chosen(&h), [0]);
++        click_with(&mut h, "Page 3", Modifiers::SHIFT);
++        assert_eq!(chosen(&h), [0, 1, 2]);
++        click_with(&mut h, "Page 2", Modifiers::COMMAND);
++        assert_eq!(chosen(&h), [0, 2]);
++        click_with(&mut h, "Page 5", Modifiers::COMMAND);
++        assert_eq!(chosen(&h), [0, 2, 4]);
++        let start = h.state().session.journal.len();
++        click(&mut h, "Delete selected pages");
++        assert_eq!(journal_from(&h, start), [("layout.pages.delete".to_owned(), json!({"pages": [0, 2, 4]}))]);
++        assert_eq!(document(&h).page_count(), 2);
++        // The document changed: the choice is gone, back to the current page.
++        assert_eq!(chosen(&h).len(), 1);
++        click_with(&mut h, "Page 1", Modifiers::SHIFT);
++        click_with(&mut h, "Page 2", Modifiers::NONE);
++        assert_eq!(chosen(&h), [1], "a plain click chooses just that page");
++    }
++
++    /// Chosen pages dragged together: onto a page they move beside it, beside a spread they join it, each in one step.
++    #[test]
++    fn chosen_pages_drag_together() {
++        let mut h = open(app_with(5, false), vec2(300.0, 900.0));
++        let ids: Vec<_> = (0..5).map(|i| document(&h).page(i).unwrap().id).collect();
++        click_with(&mut h, "Page 1", Modifiers::NONE);
++        click_with(&mut h, "Page 2", Modifiers::SHIFT);
++        let start = h.state().session.journal.len();
++        let (from, to) = (pos_of(&h, "Page 1"), pos_of(&h, "Page 5"));
++        drag(&mut h, from, to, Modifiers::NONE);
++        assert_eq!(journal_from(&h, start), [("layout.pages.move".to_owned(), json!({"pages": [0, 1], "to": 4}))]);
++        let order: Vec<_> = (0..5).map(|i| document(&h).page(i).unwrap().id).collect();
++        assert_eq!(order, [ids[2], ids[3], ids[4], ids[0], ids[1]]);
++        // Pages 1 and 3 (ids 2 and 4) just right of page 2 (id 3) → one spread [3 2 4].
++        click_with(&mut h, "Page 1", Modifiers::NONE);
++        click_with(&mut h, "Page 3", Modifiers::COMMAND);
++        let (from, to) = (pos_of(&h, "Page 1"), h.get_by_label("Page 2").rect().right_center() + vec2(8.0, 0.0));
++        drag(&mut h, from, to, Modifiers::NONE);
++        let d = document(&h);
++        let spread: Vec<_> = d.spreads.iter().find(|s| s.pages.len() > 1).unwrap().pages.iter().map(|p| p.id).collect();
++        assert_eq!(spread, [ids[3], ids[2], ids[4]]);
++        d.check().unwrap();
++    }
+ }
+diff --git a/crates/ui-egui/src/state.rs b/crates/ui-egui/src/state.rs
+index b522ab977..01c589f8e 100644
+--- a/crates/ui-egui/src/state.rs
++++ b/crates/ui-egui/src/state.rs
+@@ -244,6 +244,10 @@ pub struct UiState {
+     /// document it belongs to (a selection never carries over to another document or session).
+     #[serde(skip)]
+     pub pages_selected_parent: Option<(u64, designcraft_doc::SpreadId)>,
++    /// The pages chosen in the Pages panel with Shift- or Cmd/Ctrl-click: the uid and revision of the document they
++    /// were chosen in (any change to it lets them go), the pages, and the page a Shift-click ranges from.
++    #[serde(skip)]
++    pub pages_chosen: Option<(u64, u64, Vec<usize>, usize)>,
+     /// The Pages panel's Panel Options.
+     pub pages_panel: panels::pages::PanelOptions,
+     /// Edit › Color Settings (re-applied at start).
+@@ -460,6 +464,7 @@ impl Default for UiState {
+             skip_delete_pages_warning: false,
+             pages_parents_height: None,
+             pages_selected_parent: None,
++            pages_chosen: None,
+             pages_panel: Default::default(),
+             color_settings: None,
+             color_profiles: Vec::new(),

@@ -21,6 +21,9 @@ features. Get new versions from the Releases page instead.
 - **Drag pages into spreads.** In the Pages panel, drag a page just past a spread's edge, or onto
   the line between two of its pages. A line shows where it goes. Dropping it in the middle of a
   page still moves it as before.
+- **Select several pages.** Shift-click a page to select a range, or Cmd-click (Ctrl-click on Windows) to add or
+  remove one. Drag any selected page to move them all, or into a spread; Delete selected pages deletes them all. A
+  plain click goes back to selecting one page.
 
 ## How it works
 
